@@ -6,12 +6,6 @@
 #include "error.h"
 #include "mesh/NodeDB.h"
 
-#if defined(LR2021_DCDC_WORKAROUND) && RADIOLIB_GODMODE
-// The DCDC sensitivity workaround pokes RadioLib-internal DCDC registers that are NOT exposed via the
-// public LR2021.h, so pull in the internal register map explicitly. Opt-in only (see LR2021_DCDC_WORKAROUND).
-#include <modules/LR2021/LR2021_registers.h>
-#endif
-
 // Keep LR20x0 naming while RadioLib exposes LR2021 symbols.
 #ifndef LR20x0
 #define LR20x0 LR2021
@@ -71,6 +65,13 @@ static const Module::RfSwitchMode_t lr20x0_rfswitch_table[] = {
 
 // Last programmed carrier; LF/HF hops use full begin() (live setOutputPower returns -706).
 static float lr20x0LastFreqMHz = 0;
+
+// Boards whose NRESET is not a GPIO (e.g. behind an IO expander) pulse it here; RadioLib's reset() is a no-op then.
+// A weak default rather than a weak reference: Mach-O ld rejects undefined weak symbols.
+extern "C" __attribute__((weak, noinline)) bool variant_pre_radio_reset(void)
+{
+    return true;
+}
 
 // Unlike SX126x/LR11x0 (on/off bool), the LR2021 RX gain boost is a 0-7 level (0 = disabled, 7 = max boost).
 // Map the historical on/off sx126x_rx_boosted_gain flag to max boost when enabled.
@@ -190,6 +191,13 @@ template <typename T> bool LR20x0Interface<T>::init()
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
 
+    if (res == RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
+        // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
+        // to avoid the TCXO startup time on each TX/RX transition.
+        const int16_t xoscRes = lora.setStandbyXOSC(true);
+        LOG_DEBUG("Keep TCXO on in standby, result: %d", xoscRes);
+    }
+
     // Some basic info about the module's explicit firmware version - no other info available
     // Currently requires radiolib godmode
 
@@ -203,10 +211,8 @@ template <typename T> bool LR20x0Interface<T>::init()
     }
 #endif
 
-    // Semtech DCDC sensitivity workaround for sub-GHz operation - applied here after lora.begin() has set the
-    // packet type and modulation params. reconfigure() reapplies it after its own modulation changes.
     if (res == RADIOLIB_ERR_NONE)
-        applyDcdcWorkaround();
+        applyRegulator();
 
     applyCustomLfPaTable(getFreq());
 
@@ -216,18 +222,6 @@ template <typename T> bool LR20x0Interface<T>::init()
 
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setCRC(2);
-
-    // Standard DCDC ramp timing from RadioLib workarounds (register 0x00F20024)
-    // Currently requires radiolib godmode
-#if RADIOLIB_GODMODE
-    if (res == RADIOLIB_ERR_NONE) {
-        uint8_t rampTimes[4] = {15, 15, 15, 15}; // Standard case for all conditions
-        // godmode-only DCDC ramp tuning: log failures but don't fail init (radio is already up)
-        int16_t rmRes = lora.setRegMode(RADIOLIB_LR2021_REG_MODE_SIMO_NORMAL, rampTimes);
-        if (rmRes != RADIOLIB_ERR_NONE)
-            LOG_WARN("LR2021 setRegMode failed: %d", rmRes);
-    }
-#endif
 
 #ifdef LR2021_DIO_AS_RF_SWITCH
     bool dioAsRfSwitch = true;
@@ -256,8 +250,10 @@ template <typename T> bool LR20x0Interface<T>::init()
         }
     }
 
-    if (res == RADIOLIB_ERR_NONE)
+    if (res == RADIOLIB_ERR_NONE) {
+        boundBusyWait();
         startReceive(); // start receiving
+    }
 
     lr20x0LastFreqMHz = getFreq();
     return res == RADIOLIB_ERR_NONE;
@@ -265,9 +261,19 @@ template <typename T> bool LR20x0Interface<T>::init()
 
 template <typename T> bool LR20x0Interface<T>::reconfigure()
 {
+    // A readout between these calls would clear the flags they set up, or move the chip out from under them
+    RadioSequence seq(this);
     // Propagated to the return value below, separately from the chip-programming outcome, so a
     // base-class failure isn't masked as success.
     const bool reconfigureSuccess = RadioLibInterface::reconfigure();
+
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // A reconfigure standbys the chip and owns the re-arm that follows, so an RX the readout task armed at TX_DONE is
+    // void from here. Left set, adoptReceiveArmedFromIsr() would report armed for an RX that no longer exists and, via
+    // the base startReceive() it calls, clear rxOffline and chipRecoveryFailures for a chip that never took one -
+    // zeroing the ladder and the rxOffline that periodicRadioMaintenance() gates its retry on.
+    rearmState = REARM_NONE;
+#endif
 
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) {
         limitPower(LR2021_MAX_POWER_HF);
@@ -367,11 +373,6 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
         LOG_INFO("LR20x0 recovered after re-init");
     }
 
-    // setSpreadingFactor/setBandwidth/setCodingRate each re-run setLoRaModulationParams(), which resets
-    // the DCDC configure state, so reapply the workaround before we resume receiving.
-    if (standbySuccess)
-        applyDcdcWorkaround();
-
     startReceive();
     lr20x0LastFreqMHz = freq;
     return reconfigureSuccess;
@@ -410,8 +411,14 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
         float tcxoVoltage = 0;
 #endif
 
+        if (!variant_pre_radio_reset()) {
+            LOG_ERROR("LR20x0 variant reset pulse failed");
+            return false;
+        }
+
         delay(10); // same TCXO settle window as init()
 
+        rxArmedContinuous = false; // begin() resets the chip
         int res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
         if (res == RADIOLIB_ERR_SPI_CMD_FAILED) {
             LOG_WARN("LR20x0 band-hop begin SPI_CMD_FAILED, retrying");
@@ -429,6 +436,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             return false;
         }
 
+        applyRegulator();
         applyCustomLfPaTable(freq);
 
         lr20x0LastFreqMHz = freq;
@@ -453,9 +461,6 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             return false;
         }
-
-        // begin() above reprogrammed the modulation params, so the DCDC configure state is reset here too.
-        applyDcdcWorkaround();
 
         return true;
     }
@@ -490,67 +495,30 @@ template <typename T> void LR20x0Interface<T>::selectLfPaTable(float freq)
 #endif
 }
 
-// Semtech DCDC sensitivity workaround for sub-GHz operation on engineering sample date code 2513.
-// Worthy of note is that we tested this on non-engineering samples and it didn't make any difference, but
-// we went to the trouble of writing this, so it can stay in, albeit gated behind a compile-time option.
-// lr20xx_workarounds_dcdc_reset must follow setPacketType; lr20xx_workarounds_dcdc_configure must follow
-// setModulationParams. In init() both hold once lora.begin() returns; in reconfigure() the caller invokes this
-// after setSpreadingFactor/setBandwidth/setCodingRate, whose RadioLib implementations re-run
-// setLoRaModulationParams() and reset the DCDC configure state. Only applies to sub-GHz; 2.4 GHz (LORA_24) is
-// excluded. Opt-in only: requires -DLR2021_DCDC_WORKAROUND (and RADIOLIB_GODMODE for the internal register access).
-template <typename T> void LR20x0Interface<T>::applyDcdcWorkaround()
+template <typename T> void LR20x0Interface<T>::applyRegulator()
 {
-#if defined(LR2021_DCDC_WORKAROUND) && RADIOLIB_GODMODE
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24)
-        return;
-
-    // Helper: set DCDC LF frequency register and re-apply the current RF frequency.
-    auto dcdcSetFreq = [&](uint32_t freqHz) -> int16_t {
-        const uint32_t freqLf = (uint32_t)((float)freqHz * 1.048576f);
-        int16_t s = lora.writeRegMem32(RADIOLIB_LR2021_REG_DCDC_FREQ_LF, &freqLf, 1);
-        if (s != RADIOLIB_ERR_NONE)
-            return s;
-        uint32_t rawRfFreq = 0;
-        s = lora.readRegMem32(RADIOLIB_LR2021_REG_RTTOF_RF_FREQ, &rawRfFreq, 1);
-        if (s != RADIOLIB_ERR_NONE)
-            return s;
-        // Convert PLL steps to Hz: (steps * 15625 + 16383) / 16384
-        uint32_t rfHz = (uint32_t)(((uint64_t)rawRfFreq * 15625ULL + 16383ULL) / 16384ULL);
-        return lora.setRfFrequency(rfHz);
-    };
-
-    // dcdc_reset: reset RISE/FALL ramp fields to conservative 15/15 at 2.8 MHz
-    int16_t dcdcRes = lora.writeRegMemMask32(RADIOLIB_LR2021_REG_DCDC_SWITCHER, 0xFu << 20, 15u << 20);
-    if (dcdcRes == RADIOLIB_ERR_NONE)
-        dcdcRes = lora.writeRegMemMask32(RADIOLIB_LR2021_REG_DCDC_SWITCHER, 0xFu << 16, 15u << 16);
-    if (dcdcRes == RADIOLIB_ERR_NONE)
-        dcdcRes = dcdcSetFreq(2800000);
-
-    // dcdc_configure: tune RISE/FALL and DC freq based on ADC decimation and RX path.
-    // Matches lr20xx_workarounds_dcdc_configure() exactly.
-    if (dcdcRes == RADIOLIB_ERR_NONE) {
-        uint32_t adcCtrl = 0, rxPath = 0;
-        dcdcRes = lora.readRegMem32(RADIOLIB_LR2021_REG_DCDC_ADC_CTRL, &adcCtrl, 1);
-        if (dcdcRes == RADIOLIB_ERR_NONE)
-            dcdcRes = lora.readRegMem32(RADIOLIB_LR2021_REG_DCDC_RX_PATH, &rxPath, 1);
-        if (dcdcRes == RADIOLIB_ERR_NONE) {
-            const uint32_t anaDec = (adcCtrl >> 8) & 0x7;
-            const bool isRxHf = (rxPath & 0x3) == 1;
-            // Narrowband sub-GHz path (ana_dec 1 or 2): use tighter RISE=11/FALL=13 timing
-            const uint32_t rise = (!isRxHf && (anaDec == 1 || anaDec == 2)) ? 11u : 15u;
-            const uint32_t fall = (!isRxHf && (anaDec == 1 || anaDec == 2)) ? 13u : 15u;
-            dcdcRes = lora.writeRegMemMask32(RADIOLIB_LR2021_REG_DCDC_SWITCHER, 0xFu << 20, rise << 20);
-            if (dcdcRes == RADIOLIB_ERR_NONE)
-                dcdcRes = lora.writeRegMemMask32(RADIOLIB_LR2021_REG_DCDC_SWITCHER, 0xFu << 16, fall << 16);
-            if (dcdcRes == RADIOLIB_ERR_NONE)
-                dcdcRes = dcdcSetFreq(anaDec == 1 ? 4300000 : 2800000);
-        }
-    }
-    if (dcdcRes != RADIOLIB_ERR_NONE)
-        LOG_WARN("LR20x0 DCDC workaround failed: %d", dcdcRes);
-    else
-        LOG_DEBUG_RADIO("LR20x0 DCDC workaround applied");
+    // SetRegMode is refused outside STBY_RC (DS 6.3.18), and init() has already moved a TCXO board to STBY_XOSC
+    int16_t regRes = lora.standby(RADIOLIB_LR2021_STANDBY_RC);
+#ifdef LR2021_REGULATOR_LDO
+    // For modules built without the SIMO inductor on LXA/LXB
+    if (regRes == RADIOLIB_ERR_NONE)
+        regRes = lora.setRegulatorLDO();
+    const char *regName = "LDO";
+#else
+    if (regRes == RADIOLIB_ERR_NONE)
+        regRes = lora.setRegulatorDCDC();
+    const char *regName = "DC-DC";
 #endif
+#if !RADIOLIB_SPI_PARANOID
+    // The verdict comes back on the next transfer: read it here, or a refusal fails whichever command follows
+    const int16_t statusRes = module.spiConfig.checkStatusCb(&module);
+    if (regRes == RADIOLIB_ERR_NONE)
+        regRes = statusRes;
+#endif
+    if (regRes != RADIOLIB_ERR_NONE)
+        LOG_WARN("LR20x0 set %s regulator %s%d", regName, radioLibErr, regRes);
+    else
+        LOG_INFO("LR20x0 regulator: %s", regName);
 }
 
 template <typename T> void LR20x0Interface<T>::clearRadioIsr()
@@ -560,7 +528,9 @@ template <typename T> void LR20x0Interface<T>::clearRadioIsr()
 
 template <typename T> int16_t LR20x0Interface<T>::trySetStandby()
 {
-    checkNotification(); // handle any pending interrupts before we force standby
+    // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
+    // here, before its delay is up, and the standby below would cut it off with its payload still in the radio
+    checkNotificationExcept(TRANSMIT_DELAY_COMPLETED);
 
     int16_t err = lora.standby();
 
@@ -570,6 +540,7 @@ template <typename T> int16_t LR20x0Interface<T>::trySetStandby()
 
     isReceiving = false; // If we were receiving, not any more
     activeReceiveStart = 0;
+    rxArmedContinuous = false;
     disableInterrupt();
     completeSending(); // If we were sending, not anymore
     RadioLibInterface::setStandby();
@@ -599,7 +570,48 @@ template <typename T> void LR20x0Interface<T>::addReceiveMetadata(meshtastic_Mes
  */
 template <typename T> void LR20x0Interface<T>::configHardwareForSend()
 {
+    rxArmedContinuous = false; // the transmission takes the chip out of RX
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rearmState = REARM_NONE; // only this TX's TX_DONE may re-arm, never a stale one from a TX the poll completed
+    rxArmedBeforeTxDone = false;
+#endif
     RadioLibInterface::configHardwareForSend();
+}
+
+template <typename T> int16_t LR20x0Interface<T>::launchTransmit(size_t numbytes)
+{
+    // RadioLib's TX staging appends to the TX FIFO and never empties it, so bytes a cut-short TX left there would go out
+    // ahead of this packet, at this packet's length, and push every later packet out of line by the same amount.
+    uint16_t level = 0;
+    const bool levelRead = readTxFifoLevel(level);
+    if (level)
+        LOG_WARN("LR20x0 TX FIFO held %u bytes from an earlier TX, cleared", (unsigned)level);
+    if (!levelRead || level)
+        module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_TX_FIFO, NULL, 0, true, true); // private in RadioLib
+    return RadioLibInterface::launchTransmit(numbytes);
+}
+
+template <typename T> void LR20x0Interface<T>::discardUnreadRxFrame()
+{
+    // The FIFO appends, so a frame left in it is read out as the start of the next one, which then fails to decode
+    module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO, NULL, 0, true, true); // private in RadioLib
+}
+
+template <typename T> bool LR20x0Interface<T>::readTxFifoLevel(uint16_t &level)
+{
+    // RadioLib's getTxFifoLevel() is private, so read it as RadioLib does: the command, then the reply in a second transfer
+    // with no command in front. The width swap is safe for the reason readChipMode() gives.
+    uint8_t buff[2] = {0};
+    if (module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_GET_TX_FIFO_LEVEL, NULL, 0, true, false) != RADIOLIB_ERR_NONE)
+        return false;
+    const Module::BitWidth_t width = module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD];
+    module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD] = Module::BITS_0;
+    const int16_t res = module.SPIreadStream((uint16_t)RADIOLIB_LR2021_CMD_NOP, buff, sizeof(buff), true, false);
+    module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD] = width;
+    if (res != RADIOLIB_ERR_NONE)
+        return false;
+    level = ((uint16_t)buff[0] << 8) | buff[1];
+    return true;
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping
@@ -638,12 +650,114 @@ template <typename T> void LR20x0Interface<T>::startReceive()
     }
 
     RadioLibInterface::startReceive();
+    rxArmedContinuous = true; // RADIOLIB_LR2021_RX_TIMEOUT_INF: continuous
 
     // Must be done AFTER starting receive, because startReceive clears (possibly stale) interrupt pending register bits
     enableInterrupt(isrRxLevel0);
     checkRxDoneIrqFlag();
 #endif
 }
+
+template <typename T> uint8_t LR20x0Interface<T>::readChipMode()
+{
+    // Any NOP transfer returns stat1 and stat2 first, but SPItransferStream() drops the configured 16-bit status from the
+    // front, so read them as data with the width cleared for the transfer, as RadioLib's own status reads do. stat2 bits
+    // 2..0 are the mode. FS is the chip on its way to TX or RX, so look again for up to 1 ms.
+    //
+    // spiConfig belongs to the Module, so the swap below would be visible to anything else talking to this radio: every
+    // caller of this is inside a RadioSequence, which is also what the readout task takes before it touches the chip, so
+    // nothing else can be mid-transfer here. RadioLib's own LRxxxx::getStatus() would make the swap unnecessary, but it
+    // is protected, and reads the reply at the wrong offset until jgromes/RadioLib fixes it.
+    uint8_t buff[2] = {0};
+    uint8_t mode = 0xFF;
+    for (int tries = 0; tries < 10; tries++) {
+        const Module::BitWidth_t width = module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS];
+        module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS] = Module::BITS_0;
+        const int16_t res = module.SPItransferStream(NULL, 0, false, NULL, buff, sizeof(buff), true);
+        module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS] = width;
+        if (res != RADIOLIB_ERR_NONE)
+            return 0xFF;
+        mode = buff[1] & 0x07;
+        if (mode != LR20X0_CHIP_MODE_FS)
+            break;
+        delayMicroseconds(100);
+    }
+    return mode;
+}
+
+template <typename T> bool LR20x0Interface<T>::resumeRunningReceive()
+{
+    // A continuous RX keeps listening after RX_DONE and after CRC or header errors, so pick it back up instead of a standby
+    // and restart. Checked on the chip, as the LR2021 datasheet does not say it for every error.
+    if (!rxArmedContinuous)
+        return false;
+    const uint8_t mode = readChipMode();
+    if (mode != LR20X0_CHIP_MODE_RX) {
+        LOG_WARN("LR20x0 RX not running after a frame (chip mode %u), restarting it", (unsigned)mode);
+        rxArmedContinuous = false;
+        return false;
+    }
+    // No flag clearing, as in SX126xInterface::resumeRunningReceive(): a latched RX_DONE here is a next frame
+    activeReceiveStart = 0; // the frame it timed is done; a preamble now is the next one
+    RadioLibInterface::startReceive();
+    enableInterrupt(isrRxLevel0);
+    checkRxDoneIrqFlag(); // an RX_DONE that beat the resume
+    return true;
+}
+
+#ifdef MESHTASTIC_RX_READOUT_TASK
+template <typename T> bool INTERRUPT_ATTR LR20x0Interface<T>::rearmReceiveFromIsr()
+{
+    // The interrupt cannot call RadioLib, so the readout task, above the main loop, re-arms as soon as it returns.
+    rearmState = REARM_PENDING;
+    if (requestRearmFromIsr())
+        return true;
+    rearmState = REARM_NONE;
+    return false;
+}
+
+template <typename T> void LR20x0Interface<T>::rearmReceiveFromTask()
+{
+    // Outside any radio-thread sequence. If the thread got there first, it took the re-arm over and left nothing to do.
+    RadioSequence seq(this);
+    if (rearmState != REARM_PENDING)
+        return;
+    // What startReceive() sends, less the standby: after TX_DONE the chip has already fallen back to standby.
+    int16_t err = lora.setPreambleLength(preambleLength);
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            lora.startReceive(RADIOLIB_LR2021_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS, RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+    rearmErr = err;
+    if (err != RADIOLIB_ERR_NONE) {
+        rearmState = REARM_FAILED;
+        return;
+    }
+    rearmState = REARM_ARMED;
+    rxArmedContinuous = true; // so a frame the task reads before the thread adopts finds the chip still listening
+    // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
+    // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
+    rxArmedBeforeTxDone = true;
+    enableInterrupt(isrRxLevel0);
+}
+
+template <typename T> bool LR20x0Interface<T>::adoptReceiveArmedFromIsr()
+{
+    // Called inside the post-TX sequence, so the task cannot be mid re-arm: it has either finished or not started, and
+    // clearing the state here stops it starting.
+    const uint8_t state = rearmState;
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false; // this is the TX_DONE; frames the task read meanwhile were delivered ahead of it
+    if (state == REARM_FAILED)
+        LOG_WARN("LR20x0 RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
+    if (state != REARM_ARMED)
+        return false;
+    RadioLibInterface::startReceive();
+    rxArmedContinuous = true; // the task armed a continuous RX
+    enableInterrupt(isrRxLevel0);
+    checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
+    return true;
+}
+#endif
 
 /** Is the channel currently active? */
 template <typename T> bool LR20x0Interface<T>::isChannelActive()
@@ -729,6 +843,7 @@ template <typename T> bool LR20x0Interface<T>::resetAGC()
     LOG_DEBUG_RADIO("LR20x0 AGC reset: warm sleep + Calibrate(0x3F)");
 
     // 1. Warm sleep - powers down the analog frontend, resetting AGC state
+    rxArmedContinuous = false; // the warm sleep stops RX
     lora.sleep(true, 0);
 
     // 2. Wake to RC standby for stable calibration
@@ -756,12 +871,17 @@ template <typename T> bool LR20x0Interface<T>::sleep()
 {
     // \todo Display actual typename of the adapter, not just `LR20x0`
     LOG_DEBUG_RADIO("LR20x0 entering sleep mode");
+    // trySetStandby() and the sleep command below are one sequence: a readout landing between them talks to a chip
+    // that is on its way down, and the standby would be undone by the arm a readout's caller can follow it with.
+    RadioSequence seq(this);
     (void)trySetStandby(); // Stop any pending operations - the chip is being put to sleep, a failure must not crash
 
     // turn off TCXO if it was powered
     lora.setTCXO(0);
 
-    // put chipset into sleep mode (we've already disabled interrupts by now)
+    // put chipset into sleep mode. Interrupts are not necessarily detached here - disable() and NodeDB's
+    // config-reload park both reach this with the ISR still attached - so the lock above is what keeps
+    // the readout task out of it rather than the absence of interrupts.
     bool keepConfig = false;
     lora.sleep(keepConfig, 0); // Note: we do not keep the config, full reinit will be needed
 

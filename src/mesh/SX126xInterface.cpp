@@ -23,10 +23,9 @@
 #define SX126X_MAX_POWER 22
 #endif
 
-template <typename T>
-SX126xInterface<T>::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
-                                    RADIOLIB_PIN_TYPE busy)
-    : RadioLibInterface(hal, cs, irq, rst, busy, &lora), lora(&module)
+SX126xInterface::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
+                                 RADIOLIB_PIN_TYPE busy, SX126x &chip)
+    : RadioLibInterface(hal, cs, irq, rst, busy, &chip), lora(chip)
 {
     LOG_DEBUG_RADIO("SX126xInterface(cs=%d, irq=%d, rst=%d, busy=%d)", cs, irq, rst, busy);
 }
@@ -34,7 +33,7 @@ SX126xInterface<T>::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs
 /// Initialise the Driver transport hardware and software.
 /// Make sure the Driver is properly configured before calling init().
 /// \return true if initialisation succeeded.
-template <typename T> bool SX126xInterface<T>::init()
+bool SX126xInterface::init()
 {
 
 // Typically, the RF switch on SX126x boards is controlled by two signals, which are negations of each other (switched RFIO
@@ -61,7 +60,7 @@ template <typename T> bool SX126xInterface<T>::init()
     loraFEMInterface.init();
     // Apply saved FEM LNA mode from config
     if (loraFEMInterface.isLnaCanControl()) {
-        loraFEMInterface.setLNAEnable(config.lora.fem_lna_mode != meshtastic_Config_LoRaConfig_FEM_LNA_Mode_DISABLED);
+        loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
     }
 #endif
 
@@ -90,11 +89,6 @@ template <typename T> bool SX126xInterface<T>::init()
         LOG_DEBUG_RADIO("TCXO_OPTIONAL: no Vref configured, probing default TCXO Vref %f V on DIO3", tcxoVoltage);
     else
         LOG_DEBUG_RADIO("Lora.DIO3_TCXO_VOLTAGE set, DIO3 as TCXO Vref %f V", tcxoVoltage);
-#else
-    if (tcxoVoltage == 0.0)
-        LOG_DEBUG_RADIO("SX126X_DIO3_TCXO_VOLTAGE not defined, DIO3 not used as TCXO Vref");
-    else
-        LOG_DEBUG_RADIO("SX126X_DIO3_TCXO_VOLTAGE defined, DIO3 as TCXO Vref %f V", tcxoVoltage);
 #endif
     setTransmitEnable(false);
 
@@ -102,8 +96,23 @@ template <typename T> bool SX126xInterface<T>::init()
 
     if (!reinitChip())
         return false;
+    boundBusyWait();
 
     startReceive(); // start receiving
+
+    // Init-failure debug aid, disabled: a raw SPI read and parseStatusCb swap racing the RX readout task (needs a RadioSequence).
+    // static uint8_t status;
+    // uint8_t errors[2] = {0, 0};
+    // static Module::SPIparseStatusCb_t parse;
+    // parse = module.spiConfig.parseStatusCb;
+    // module.spiConfig.parseStatusCb = [](uint8_t in) -> int16_t {
+    //     status = in;
+    //     return parse ? parse(in) : RADIOLIB_ERR_NONE;
+    // };
+    // const int16_t readRes = module.SPIreadStream(RADIOLIB_SX126X_CMD_GET_DEVICE_ERRORS, errors, 2);
+    // module.spiConfig.parseStatusCb = parse;
+    // if (readRes == RADIOLIB_ERR_NONE)
+    //     LOG_DEBUG("SX126x status 0x%02x, device errors 0x%02x%02x", status, errors[0], errors[1]);
 
     return true;
 }
@@ -111,7 +120,7 @@ template <typename T> bool SX126xInterface<T>::init()
 // begin() and the chip-side setup that a reset chip loses: begin() hardware-resets the chip, then
 // PA ramp, OCP limit, DIO2-as-RF-switch, RF switch pins, RX gain, the 0x8B5 RX patch, and CRC are
 // reprogrammed. Shared by init() and by reconfigure()'s recovery path.
-template <typename T> bool SX126xInterface<T>::reinitChip()
+bool SX126xInterface::reinitChip()
 {
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
@@ -123,7 +132,11 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
+    int res = beginChip(useRegulatorLDO);
+    // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
+    // follow it so logs and later begin() calls reflect the oscillator actually in use.
+    if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == 0)
+        tcxoVoltage = 0;
 
     // Chip answered but would not start on the TCXO: retry on the XTAL. CHIP_NOT_FOUND is a
     // wiring or SPI fault, where a second attempt only hides it. Portduino only - an embedded
@@ -137,7 +150,7 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
     if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
         LOG_WARN("SX126x init failed with TCXO Vref %f V (err %d), retrying without TCXO", tcxoVoltage, res);
         tcxoVoltage = 0;
-        res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
+        res = beginChip(useRegulatorLDO);
         if (res == RADIOLIB_ERR_NONE)
             LOG_INFO("SX126x init success without TCXO (XTAL mode)");
     }
@@ -191,8 +204,8 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
     }
 
     if (res == RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
-        // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered: from STDBY_RC every SetRx and SetTx
-        // first waits out the TCXO start-up delay (5 ms by RadioLib's default).
+        // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
+        // to avoid the TCXO startup time on each TX/RX transition.
         const int16_t xoscRes = lora.setStandbyXOSC(true);
         LOG_DEBUG("Keep TCXO on in standby, result: %d", xoscRes);
     }
@@ -204,6 +217,7 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
         LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", portduino_config.lora_rxen_pin.pin,
                         portduino_config.lora_txen_pin.pin);
         lora.setRfSwitchPins(portduino_config.lora_rxen_pin.pin, portduino_config.lora_txen_pin.pin);
+        noteRfSwitchPins(portduino_config.lora_rxen_pin.pin, portduino_config.lora_txen_pin.pin);
     }
 #else
 #ifndef SX126X_RXEN
@@ -217,6 +231,7 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
     if (res == RADIOLIB_ERR_NONE) {
         LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", SX126X_RXEN, SX126X_TXEN);
         lora.setRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
+        noteRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
     }
 #endif
     if (config.lora.sx126x_rx_boosted_gain) {
@@ -241,7 +256,7 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     // begin() applied the optimization table; re-apply the fixed PA config.
     if (res == RADIOLIB_ERR_NONE)
-        res = lora.setOutputPower(power, false);
+        res = setOutputPowerFixedPa(power);
 #endif
 
     if (res != RADIOLIB_ERR_NONE)
@@ -249,7 +264,7 @@ template <typename T> bool SX126xInterface<T>::reinitChip()
     return res == RADIOLIB_ERR_NONE;
 }
 
-template <typename T> int16_t SX126xInterface<T>::programModemParams()
+int16_t SX126xInterface::programModemParams()
 {
     // configure publicly accessible settings
     int16_t err = lora.setSpreadingFactor(sf);
@@ -300,7 +315,7 @@ template <typename T> int16_t SX126xInterface<T>::programModemParams()
         power = -9;
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
-    err = lora.setOutputPower(power, false); // external PA: fixed PA config
+    err = setOutputPowerFixedPa(power); // external PA: fixed PA config
 #else
     err = lora.setOutputPower(power);
 #endif
@@ -319,9 +334,19 @@ template <typename T> int16_t SX126xInterface<T>::programModemParams()
     return RADIOLIB_ERR_NONE;
 }
 
-template <typename T> bool SX126xInterface<T>::reconfigure()
+bool SX126xInterface::reconfigure()
 {
+    // A readout between these calls would clear the flags they set up, or move the chip out from under them
+    RadioSequence seq(this);
     RadioLibInterface::reconfigure();
+
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // A reconfigure standbys the chip and owns the re-arm that follows, so an RX the readout task armed at TX_DONE is
+    // void from here. Left set, adoptReceiveArmedFromIsr() would report armed for an RX that no longer exists and, via
+    // the base startReceive() it calls, clear rxOffline and chipRecoveryFailures for a chip that never took one -
+    // zeroing the ladder and the rxOffline that periodicRadioMaintenance() gates its retry on.
+    rearmState = REARM_NONE;
+#endif
 
     // set mode to standby - a chip that lost its state to a reset/brownout can time out here (-707),
     // so don't let setStandby()'s assert fire before the recovery below gets a chance
@@ -341,18 +366,27 @@ template <typename T> bool SX126xInterface<T>::reconfigure()
         LOG_INFO("SX126x recovered after re-init");
     }
 
+#ifdef ARCH_PORTDUINO
+    // RadioLib's TX staging ends in fixSensitivity(), which programs the sensitivity register from the configured
+    // bandwidth (datasheet 15.1), and setBandwidth() does not redo it. The modem params just moved, so the next TX
+    // has to be a full staging and not the launch that skips the register fixes.
+    txStagedByRadioLib = false;
+    prestagedLen = 0;
+    earlyStagedLen = 0;
+#endif
+
     startReceive(); // restart receiving
 
     return true;
 }
 
-template <typename T> int16_t SX126xInterface<T>::getCurrentRSSI()
+int16_t SX126xInterface::getCurrentRSSI()
 {
     float rssi = lora.getRSSI(false);
     return (int16_t)round(rssi);
 }
 
-template <typename T> void SX126xInterface<T>::setRadioIsr(void (*callback)())
+void SX126xInterface::setRadioIsr(void (*callback)())
 {
 #ifdef LORA_DIO1_SOFTWARE_POLL
     irqPollingActive = true;
@@ -363,7 +397,7 @@ template <typename T> void SX126xInterface<T>::setRadioIsr(void (*callback)())
 #endif
 }
 
-template <typename T> void SX126xInterface<T>::clearRadioIsr()
+void SX126xInterface::clearRadioIsr()
 {
 #ifdef LORA_DIO1_SOFTWARE_POLL
     irqPollingActive = false;
@@ -373,7 +407,7 @@ template <typename T> void SX126xInterface<T>::clearRadioIsr()
 }
 
 #ifdef LORA_DIO1_SOFTWARE_POLL
-template <typename T> void SX126xInterface<T>::handleSoftwareLoraIrqPoll()
+void SX126xInterface::handleSoftwareLoraIrqPoll()
 {
     if (!irqPollingActive)
         return;
@@ -408,9 +442,11 @@ template <typename T> void SX126xInterface<T>::handleSoftwareLoraIrqPoll()
 }
 #endif
 
-template <typename T> int16_t SX126xInterface<T>::trySetStandby()
+int16_t SX126xInterface::trySetStandby()
 {
-    checkNotification(); // handle any pending interrupts before we force standby
+    // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
+    // here, before its delay is up, and the standby below would cut it off with its payload still in the radio
+    checkNotificationExcept(TRANSMIT_DELAY_COMPLETED);
 
     int16_t err = lora.standby();
     if (err == RADIOLIB_ERR_SPI_CMD_TIMEOUT) {
@@ -435,7 +471,7 @@ template <typename T> int16_t SX126xInterface<T>::trySetStandby()
     return err;
 }
 
-template <typename T> void SX126xInterface<T>::setStandby()
+void SX126xInterface::setStandby()
 {
     int16_t err = trySetStandby();
 #ifdef ARCH_PORTDUINO
@@ -448,19 +484,26 @@ template <typename T> void SX126xInterface<T>::setStandby()
 /**
  * Add SNR data to received messages
  */
-template <typename T> void SX126xInterface<T>::addReceiveMetadata(meshtastic_MeshPacket *mp)
+void SX126xInterface::addReceiveMetadata(meshtastic_MeshPacket *mp)
 {
     // LOG_DEBUG("PacketStatus %x", lora.getPacketStatus());
     mp->rx_snr = lora.getSNR();
     mp->rx_rssi = lround(lora.getRSSI());
+#if HAS_LORA_FEM
+    mp->rx_rssi -= loraFEMInterface.getRxLnaGainDb();
+#endif
     mp->has_rx_rssi = true; // rx_rssi has explicit presence - a genuine reading must be marked present to survive encoding
     LOG_TRACE("Corrected frequency offset: %f", lora.getFrequencyError());
 }
 
 /** We override to turn on transmitter power as needed.
  */
-template <typename T> void SX126xInterface<T>::configHardwareForSend()
+void SX126xInterface::configHardwareForSend()
 {
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rearmState = REARM_NONE; // only this TX's TX_DONE may re-arm, never a stale one from a TX the poll completed
+    rxArmedBeforeTxDone = false;
+#endif
     setTransmitEnable(true);
     RadioLibInterface::configHardwareForSend();
 }
@@ -468,7 +511,7 @@ template <typename T> void SX126xInterface<T>::configHardwareForSend()
 // For power draw measurements, helpful to force radio to stay sleeping
 // #define SLEEP_ONLY
 
-template <typename T> void SX126xInterface<T>::startReceive()
+void SX126xInterface::startReceive()
 {
 #ifdef SLEEP_ONLY
     sleep();
@@ -476,33 +519,14 @@ template <typename T> void SX126xInterface<T>::startReceive()
 
     setTransmitEnable(false);
 
-    // Continuous RX on a CH341 host: only a known-continuous RX can be resumed after RX_DONE (resumeRunningReceive())
-    // instead of restarted over the slow bus.
-    const bool continuousRx = irqPolledOverUsb();
-#ifdef ARCH_PORTDUINO_WASM
-    const char *rxMethod = "startReceive";
-#else
-    const char *rxMethod = continuousRx ? "startReceive" : "startReceiveDutyCycleAuto";
-#endif
-    auto tryStartRx = [&]() -> int16_t {
-#ifdef ARCH_PORTDUINO_WASM
-        // Continuous RX in the browser: duty-cycle sleep parks BUSY high between RX
-        // windows and stalls the slow WebUSB SPI link. No battery to save here.
-        return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
-#else
-        if (continuousRx)
-            return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
-        // We use a 16 bit preamble so this should save some power by letting radio sit in standby mostly.
-        return lora.startReceiveDutyCycleAuto(preambleLength, 8, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
-#endif
-    };
+    auto tryStartRx = [&]() -> int16_t { return startRxCommand(); };
 
     int16_t err = trySetStandby();
     if (err == RADIOLIB_ERR_NONE)
         err = tryStartRx();
 
     if (err != RADIOLIB_ERR_NONE) {
-        LOG_ERROR("SX126X %s %s%d", rxMethod, radioLibErr, err);
+        LOG_ERROR("SX126X startReceive %s%d", radioLibErr, err);
         if (maybeRecoverChipStateLoss())
             err = tryStartRx();
     }
@@ -519,7 +543,7 @@ template <typename T> void SX126xInterface<T>::startReceive()
     }
 
     RadioLibInterface::startReceive();
-    rxArmedContinuous = continuousRx;
+    rxArmedContinuous = true;
 #ifdef ARCH_PORTDUINO
     rxWritePtr = 0;         // RX's base, which RadioLib's RX start always sets to 0
     rxClobberCheck = false; // the standby before it dropped the frame a stage was noted against
@@ -531,7 +555,7 @@ template <typename T> void SX126xInterface<T>::startReceive()
 #endif
 }
 
-template <typename T> bool SX126xInterface<T>::resumeRunningReceive()
+bool SX126xInterface::resumeRunningReceive()
 {
     // Continuous RX survives RX_DONE and CRC or header errors: the chip is still listening. A restart is a standby
     // and ~10 bus transactions, deaf throughout on a CH341 host, so pick the RX back up instead.
@@ -540,10 +564,10 @@ template <typename T> bool SX126xInterface<T>::resumeRunningReceive()
     // RX_DONE and CRC_ERR are never cleared here: whoever read a frame out cleared its own flags, so anything still
     // latched belongs to a frame that has not been read, and checkRxDoneIrqFlag() below drives that readout. Clearing
     // them would erase a frame that finished while we got here - on a CH341 host the readout's own bus traffic, the
-    // overlap check included, is several round trips wide. The two early outs in handleReceiveInterrupt() that return
-    // before readData() clear them where they return. PREAMBLE/HEADER_VALID stay: they may belong to the next frame,
-    // already arriving. A stale HEADER_ERR or TIMEOUT has no readout waiting and would cost checkStaleRxFlags() a
-    // re-arm, so those two go unconditionally.
+    // overlap check included, is several round trips wide. The early outs in handleReceiveInterrupt() that return
+    // before readData(), and readData()'s own error returns, clear them where they give up. PREAMBLE/HEADER_VALID
+    // stay: they may belong to the next frame, already arriving. A stale HEADER_ERR or TIMEOUT has no readout
+    // waiting and would cost checkStaleRxFlags() a re-arm, so those two go unconditionally.
     lora.clearIrqFlags(RADIOLIB_SX126X_IRQ_HEADER_ERR | RADIOLIB_SX126X_IRQ_TIMEOUT);
     activeReceiveStart = 0; // as the standby this replaces would
     RadioLibInterface::startReceive();
@@ -559,8 +583,78 @@ template <typename T> bool SX126xInterface<T>::resumeRunningReceive()
     return true;
 }
 
+// RadioLib's duty cycle listens for 2 x minSymbols and sleeps through whatever preamble is left
+static constexpr uint16_t rxDutyCycleMinSymbols = 8;
+
+int16_t SX126xInterface::startRxCommand()
+{
+    // Every preamble we ask for is no longer than the window the duty cycle stays awake for, so it would sleep through
+    // nothing and startReceiveDutyCycleAuto() falls back to this same command anyway. Sending it outright is what lets
+    // rxArmedContinuous describe the RX the chip is really in, so resumeRunningReceive() can pick it back up after
+    // RX_DONE instead of paying for a standby and a restart. A CH341 host and WASM need it for their own reasons: a
+    // restart is deaf for several round trips over that bus, and duty-cycle sleep parks BUSY high between windows and
+    // stalls the WebUSB link. If a preamble ever outgrows the wake window, restore the duty-cycled arm and a flag
+    // saying which one was sent; this assert is here to say so.
+    static_assert(preambleLengthDefault <= 2 * rxDutyCycleMinSymbols &&
+                      wideLoraPreambleLengthDefault <= 2 * rxDutyCycleMinSymbols,
+                  "a preamble longer than the duty cycle's wake window would really sleep, so this arm would no longer "
+                  "be the continuous RX rxArmedContinuous claims");
+    return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
+}
+
+#ifdef MESHTASTIC_RX_READOUT_TASK
+bool INTERRUPT_ATTR SX126xInterface::rearmReceiveFromIsr()
+{
+    // The interrupt cannot call RadioLib, so the readout task, above the main loop, re-arms as soon as it returns.
+    rearmState = REARM_PENDING;
+    if (requestRearmFromIsr())
+        return true;
+    rearmState = REARM_NONE;
+    return false;
+}
+
+void SX126xInterface::rearmReceiveFromTask()
+{
+    // Outside any radio-thread sequence. If the thread got there first, it took the re-arm over and left nothing to do.
+    RadioSequence seq(this);
+    if (rearmState != REARM_PENDING)
+        return;
+    // What startReceive() sends, less the standby: after TX_DONE the chip has already fallen back to standby.
+    setTransmitEnable(false);
+    const int16_t err = startRxCommand();
+    rearmErr = err;
+    if (err != RADIOLIB_ERR_NONE) {
+        rearmState = REARM_FAILED;
+        return;
+    }
+    rearmState = REARM_ARMED;
+    // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
+    // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
+    rxArmedBeforeTxDone = true;
+    enableInterrupt(isrRxLevel0);
+}
+
+bool SX126xInterface::adoptReceiveArmedFromIsr()
+{
+    // Called inside the post-TX sequence, so the task cannot be mid re-arm: it has either finished or not started, and
+    // clearing the state here stops it starting.
+    const uint8_t state = rearmState;
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false; // this is the TX_DONE; frames the task read meanwhile were delivered ahead of it
+    if (state == REARM_FAILED)
+        LOG_WARN("SX126X RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
+    if (state != REARM_ARMED)
+        return false;
+    RadioLibInterface::startReceive();
+    rxArmedContinuous = true;
+    enableInterrupt(isrRxLevel0);
+    checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
+    return true;
+}
+#endif
+
 /** Is the channel currently active? */
-template <typename T> bool SX126xInterface<T>::isChannelActive()
+bool SX126xInterface::isChannelActive()
 {
     // check if we can detect a LoRa preamble on the current channel.
     // NOTE: symNum is the *encoded* SET_CAD_PARAMS value, not a raw count - RADIOLIB_SX126X_CAD_ON_4_SYMB
@@ -625,7 +719,7 @@ template <typename T> bool SX126xInterface<T>::isChannelActive()
     return false; // report the channel free: a recovered chip can TX, a dead one fails startSend safely
 }
 
-template <typename T> int16_t SX126xInterface<T>::scanChannelForTx(const ChannelScanConfig_t &cfg)
+int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
 {
     if (!irqPolledOverUsb())
         return lora.scanChannel(cfg);
@@ -671,7 +765,7 @@ template <typename T> int16_t SX126xInterface<T>::scanChannelForTx(const Channel
 }
 
 #ifdef ARCH_PORTDUINO
-template <typename T> void SX126xInterface<T>::prestageTx()
+void SX126xInterface::prestageTx()
 {
     // The payload goes in now, while nothing is listening anyway, rather than after the verdict. The CAD leaves the
     // buffer alone; a detection's RX may overwrite it, but then there is no TX and the next scan writes it again.
@@ -687,7 +781,7 @@ template <typename T> void SX126xInterface<T>::prestageTx()
     }
 }
 
-template <typename T> int16_t SX126xInterface<T>::launchTransmit(size_t numbytes)
+int16_t SX126xInterface::launchTransmit(size_t numbytes)
 {
     const bool prestaged = prestagedLen != 0 && prestagedLen == numbytes && sendingPacket && sendingPacket->id == prestagedId;
     const bool inRx = prestagedInRx;
@@ -742,7 +836,7 @@ template <typename T> int16_t SX126xInterface<T>::launchTransmit(size_t numbytes
     return RADIOLIB_ERR_NONE;
 }
 
-template <typename T> uint8_t SX126xInterface<T>::txStageBase(size_t numbytes) const
+uint8_t SX126xInterface::txStageBase(size_t numbytes) const
 {
     // The bytes just behind the write point are the last RX reaches again. Kept clear of the wrap, which the chip's
     // TX would have to follow.
@@ -755,7 +849,7 @@ static bool bufferRangesOverlap(uint8_t a, size_t lenA, uint8_t b, size_t lenB)
     return lenA && lenB && ((uint8_t)(b - a) < lenA || (uint8_t)(a - b) < lenB);
 }
 
-template <typename T> void SX126xInterface<T>::noteStagedOverFrame(uint8_t base, size_t numbytes)
+void SX126xInterface::noteStagedOverFrame(uint8_t base, size_t numbytes)
 {
     rxClobberCheck = true;
     rxClobberBase = base;
@@ -763,7 +857,7 @@ template <typename T> void SX126xInterface<T>::noteStagedOverFrame(uint8_t base,
     memcpy(rxClobberBytes, &radioBuffer, numbytes); // still the payload just written
 }
 
-template <typename T> bool SX126xInterface<T>::stageTxInRx()
+bool SX126xInterface::stageTxInRx()
 {
     if (!scanForTx || !txStagedByRadioLib || !irqPolledOverUsb())
         return false;
@@ -796,7 +890,7 @@ template <typename T> bool SX126xInterface<T>::stageTxInRx()
     return false;
 }
 
-template <typename T> bool SX126xInterface<T>::rxFrameOverlapsTxStage(size_t length)
+bool SX126xInterface::rxFrameOverlapsTxStage(size_t length)
 {
     const bool clobberCheck = rxClobberCheck;
     rxClobberCheck = false; // the frame flagged at the stage is the next one read out
@@ -823,12 +917,12 @@ template <typename T> bool SX126xInterface<T>::rxFrameOverlapsTxStage(size_t len
     return ours;
 }
 
-template <typename T> bool SX126xInterface<T>::wantsEarlyTxStage() const
+bool SX126xInterface::wantsEarlyTxStage() const
 {
     return txStagedByRadioLib && irqPolledOverUsb();
 }
 
-template <typename T> void SX126xInterface<T>::stageTxEarly(meshtastic_MeshPacket *p)
+void SX126xInterface::stageTxEarly(meshtastic_MeshPacket *p)
 {
     // Only while RX runs: a TX in flight is using the buffer, and SPI would wake a sleeping chip
     if (!p || sendingPacket || !isReceiving || !wantsEarlyTxStage())
@@ -860,7 +954,7 @@ template <typename T> void SX126xInterface<T>::stageTxEarly(meshtastic_MeshPacke
     memcpy(earlyStagedBytes, &radioBuffer, numbytes);
 }
 
-template <typename T> bool SX126xInterface<T>::takeEarlyTxStage()
+bool SX126xInterface::takeEarlyTxStage()
 {
     bool held = false;
     if (earlyStagedLen && scanForTx) {
@@ -882,14 +976,14 @@ template <typename T> bool SX126xInterface<T>::takeEarlyTxStage()
 #endif
 
 /** Could we send right now (i.e. either not actively receiving or transmitting)? */
-template <typename T> bool SX126xInterface<T>::isActivelyReceiving()
+bool SX126xInterface::isActivelyReceiving()
 {
     // The IRQ status will be cleared when we start our read operation. Check if we've started a header, but haven't yet
     // received and handled the interrupt for reading the packet/handling errors.
     return receiveDetected(lora.getIrqFlags(), RADIOLIB_SX126X_IRQ_HEADER_VALID, RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
 }
 
-template <typename T> bool SX126xInterface<T>::sleep()
+bool SX126xInterface::sleep()
 {
     // Not keeping config is busted - next time nrf52 board boots lora sending fails  tcxo related? - see datasheet
     // \todo Display actual typename of the adapter, not just `SX126x`
@@ -899,13 +993,18 @@ template <typename T> bool SX126xInterface<T>::sleep()
     earlyStagedLen = 0;         // nor the buffer
 #endif
     cadParamsValid = false; // likewise the CAD parameters
-    (void)trySetStandby();  // Stop any pending operations - the chip is being put to sleep, a failure must not crash
+    // trySetStandby() and the sleep command below are one sequence: a readout landing between them talks to a chip
+    // that is on its way down, and the standby would be undone by the arm a readout's caller can follow it with.
+    RadioSequence seq(this);
+    (void)trySetStandby(); // Stop any pending operations - the chip is being put to sleep, a failure must not crash
 
     // turn off TCXO if it was powered
     // FIXME - this isn't correct
     // lora.setTCXO(0);
 
-    // put chipset into sleep mode (we've already disabled interrupts by now)
+    // put chipset into sleep mode. Interrupts are not necessarily detached here - disable() and NodeDB's
+    // config-reload park both reach this with the ISR still attached - so the lock above is what keeps
+    // the readout task out of it rather than the absence of interrupts.
     bool keepConfig = true;
     lora.sleep(keepConfig); // Note: we do not keep the config, full reinit will be needed
 
@@ -920,7 +1019,7 @@ template <typename T> bool SX126xInterface<T>::sleep()
     return true;
 }
 
-template <typename T> bool SX126xInterface<T>::resetAGC()
+bool SX126xInterface::resetAGC()
 {
     // Safety: don't reset mid-packet
     if (sendingPacket != NULL || (isReceiving && isActivelyReceiving()))
@@ -996,7 +1095,7 @@ template <typename T> bool SX126xInterface<T>::resetAGC()
 }
 
 /** Control PA mode for GC1109 FEM - CPS pin selects full PA (txon=true) or bypass mode (txon=false) */
-template <typename T> void SX126xInterface<T>::setTransmitEnable(bool txon)
+void SX126xInterface::setTransmitEnable(bool txon)
 {
 #if HAS_LORA_FEM
     if (txon) {
