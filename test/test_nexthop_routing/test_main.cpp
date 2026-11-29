@@ -3,6 +3,8 @@
 //   M2 - NextHopRouter::getNextHop strict-neighbor gate + Router::shouldDecrementHopLimit favorite check
 //   M3 - NextHopRouter route-health freshness / failure decay
 //   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
+// Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
+// takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
 //
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
@@ -22,6 +24,7 @@
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/ReliableRouter.h"
+#include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
 #include <cstdio>
 #include <cstring>
@@ -268,6 +271,9 @@ class DupeQueueRadioInterface : public RadioInterface
         cancelCount++;
         return true;
     }
+
+    // The duplicate's packet is always queued here; perhapsCancelDupe() acts only on a queued one
+    bool findInTxQueue(NodeNum, PacketId) override { return true; }
 
     void clampToLateRebroadcastWindow(NodeNum, PacketId) override { clampCount++; }
 
@@ -784,6 +790,41 @@ void test_hoplimit_decrement_when_resolved_not_favorite(void)
     TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p)); // unique but not a favorite -> decrement
 }
 
+// shouldDecrementHopLimit() in src/mesh/Router.cpp resolves relay_node among fresh direct neighbors before it widens to
+// favorites and routers further out. The relay was heard over the air, so a node two hops away cannot have sent this
+// copy, and must not cost a favorite router's free hop just by sharing its last byte. Before the direct-neighbor pass,
+// any such collision made the wide resolution ambiguous and every packet the favorite relayed was charged a hop.
+void test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000009AB, 2, true, 60, meshtastic_Config_DeviceConfig_Role_ROUTER); // two hops out, same byte
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
+// The other side of the direct-neighbor pass: when the one neighbor with the byte is not a favorite router, that
+// neighbor is taken as the relay and the hop is charged, even though a favorite router further out shares the byte.
+// Preferring the favorite here would hand a free hop to any neighbor that collides with one.
+void test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    mockNodeDB->addNode(0x000005AB, 0, true, 60); // direct neighbor, plain CLIENT
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_TRUE(shim->shouldDecrementHopLimit(&p));
+}
+
+// A favorite router whose hop distance is unknown is no direct neighbor as far as NodeDB knows, so the direct pass
+// finds nothing. The wide pass must still run and keep its free hop, as it did before the direct pass was added.
+void test_hoplimit_preserve_favorite_router_of_unknown_distance(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    mockNodeDB->addNode(0x000007AB, 0, false, 60, meshtastic_Config_DeviceConfig_Role_ROUTER, /*favorite=*/true);
+    meshtastic_MeshPacket p = makeRelayedPacket(0xAB, 1);
+    TEST_ASSERT_FALSE(shim->shouldDecrementHopLimit(&p));
+}
+
 // ===========================================================================
 // Group 4b - CLIENT_BASE duplicate handling for favorited direct neighbors (M4)
 //
@@ -1234,6 +1275,80 @@ void test_rebroadcast_declined_send_releases_packet(void)
     TEST_ASSERT_EQUAL_INT32_MESSAGE(liveBefore, packetPoolLiveBytes(), "the declined copy must be returned to the pool");
 }
 
+class NotedPortnumProbe : public RepeatScalingModule
+{
+  public:
+    using RepeatScalingModule::lookupNotedPortnum;
+};
+
+static meshtastic_MeshPacket makeDecodedTextRebroadcast()
+{
+    return makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kRemoteNode, NODENUM_BROADCAST, 0);
+}
+
+// A full queue declines the copy; caching it then would evict the portnum of a text packet still queued.
+void test_rebroadcast_declined_send_does_not_cache_portnum(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    mockIface->declineAll = true;
+    NotedPortnumProbe probe;
+    RepeatScalingModule *previous = repeatScalingModule;
+    repeatScalingModule = &probe;
+    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+
+    const bool attempted = shim->perhapsRebroadcast(&p);
+    repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
+
+    TEST_ASSERT_TRUE(attempted);
+
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_INT32(-1, probe.lookupNotedPortnum(p.from, p.id));
+}
+
+// Control: the same text relay, accepted by the queue, is cached for its encrypted duplicates.
+void test_rebroadcast_accepted_send_caches_portnum(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    NotedPortnumProbe probe;
+    RepeatScalingModule *previous = repeatScalingModule;
+    repeatScalingModule = &probe;
+    meshtastic_MeshPacket p = makeDecodedTextRebroadcast();
+
+    const bool attempted = shim->perhapsRebroadcast(&p);
+    repeatScalingModule = previous; // before any assert: Unity's longjmp would skip a later restore
+
+    TEST_ASSERT_TRUE(attempted);
+
+    TEST_ASSERT_EQUAL_INT(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_INT32(meshtastic_PortNum_TEXT_MESSAGE_APP, probe.lookupNotedPortnum(p.from, p.id));
+}
+
+// A direct NodeInfo reply from TrafficManagementModule is a unicast the mesh must carry back to the
+// requestor. hop_limit 0 is refused outright, so such a reply never leaves the answering node.
+void test_rebroadcast_zeroHopUnicast_isNotRelayed(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
+    p.hop_start = 0;
+    p.hop_limit = 0;
+    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode); // addressed at us to relay
+
+    TEST_ASSERT_FALSE_MESSAGE(shim->perhapsRebroadcast(&p), "a zero-hop unicast must not be relayed");
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockIface->sendCount, "no packet should be handed to the radio at all");
+}
+
+void test_rebroadcast_oneHopUnicast_addressedAtUs_isRelayed(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(0x33333333);
+    p.hop_start = 1;
+    p.hop_limit = 1;
+    p.next_hop = mockNodeDB->getLastByteOfNodeNum(kLocalNode);
+
+    TEST_ASSERT_TRUE_MESSAGE(shim->perhapsRebroadcast(&p), "a one-hop unicast addressed at us must be relayed");
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockIface->sendCount, "exactly one packet should reach the radio");
+}
+
 // An already-encrypted packet never reaches perhapsEncode's TOO_LARGE check, so Router::send() is the
 // last gate before the radio queue: MeshPacket.encrypted holds 256 bytes, the radio buffer 240.
 void test_send_rejects_payload_larger_than_radio_buffer(void)
@@ -1429,6 +1544,9 @@ void setup()
     RUN_TEST(test_hoplimit_preserve_unique_favorite_router);
     RUN_TEST(test_hoplimit_decrement_on_colliding_favorites);
     RUN_TEST(test_hoplimit_decrement_when_resolved_not_favorite);
+    RUN_TEST(test_hoplimit_preserve_favorite_neighbor_over_far_router_with_same_byte);
+    RUN_TEST(test_hoplimit_decrement_when_neighbor_with_byte_is_not_favorite);
+    RUN_TEST(test_hoplimit_preserve_favorite_router_of_unknown_distance);
 
     printf("\n=== event-coordinate routing behavior ===\n");
     RUN_TEST(test_eventPolicy_reliableOriginSendSuppressesTxAndPending);
@@ -1452,6 +1570,10 @@ void setup()
     RUN_TEST(test_rebroadcast_normal_broadcast_is_relayed);
     RUN_TEST(test_rebroadcast_no_lora_broadcast_is_not_relayed);
     RUN_TEST(test_rebroadcast_declined_send_releases_packet);
+    RUN_TEST(test_rebroadcast_zeroHopUnicast_isNotRelayed);
+    RUN_TEST(test_rebroadcast_oneHopUnicast_addressedAtUs_isRelayed);
+    RUN_TEST(test_rebroadcast_declined_send_does_not_cache_portnum);
+    RUN_TEST(test_rebroadcast_accepted_send_caches_portnum);
     RUN_TEST(test_send_rejects_payload_larger_than_radio_buffer);
 #if USERPREFS_EVENT_MODE
     RUN_TEST(test_event_mode_hop_behavior);
