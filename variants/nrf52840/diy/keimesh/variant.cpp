@@ -41,6 +41,8 @@ void initVariant()
 
 void variant_shutdown()
 {
+    digitalWrite(PIN_3V3_EN, LOW); // Power down the radio, OLED and keypad
+
     // Wake from deep sleep on the scroll-wheel push
     nrf_gpio_cfg_input(INPUTDRIVER_TWO_WAY_ROCKER_BTN, NRF_GPIO_PIN_PULLUP);
     nrf_gpio_cfg_sense_set(INPUTDRIVER_TWO_WAY_ROCKER_BTN, NRF_GPIO_PIN_SENSE_LOW);
