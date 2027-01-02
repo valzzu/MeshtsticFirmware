@@ -69,6 +69,7 @@ P1.06 reaches the keypad's CH32V003 SWIO through JP1 and is left untouched.
 // SH1106 OLED. Not probed: this panel's status byte sometimes reads like an SSD1306's,
 // and the SSD1306 driver then leaves most of the screen unwritten.
 #define USE_SH1106
+#define DISPLAY_FLIP_SCREEN // Panel is mounted upside down
 
 // LED
 #define PIN_LED1 (0 + 15) // P0.15
